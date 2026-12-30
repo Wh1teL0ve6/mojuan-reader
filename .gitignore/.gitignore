@@ -1,0 +1,14 @@
+# 运行期数据（书库记录、阅读状态、解析缓存）
+data/
+!data/.gitkeep
+
+# 桌面版浏览器配置目录
+.browser-profile/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 系统
+.DS_Store
+Thumbs.db
