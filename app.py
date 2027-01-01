@@ -369,6 +369,115 @@ def book_to_summary(row):
     }
 
 
+def search_chapters(chapters, keyword, limit=50):
+    """在章节列表中全文搜索关键词，返回命中章节与上下文片段。"""
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return []
+    results = []
+    low = keyword.lower()
+    for idx, chapter in enumerate(chapters):
+        text = chapter.get("text", "")
+        pos = text.lower().find(low)
+        if pos < 0:
+            continue
+        start = max(0, pos - 40)
+        end = min(len(text), pos + len(keyword) + 40)
+        snippet = ("…" if start else "") + text[start:end].replace("\n", " ") + ("…" if end < len(text) else "")
+        results.append({"chapter": idx, "title": chapter.get("title", ""), "snippet": snippet})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def export_backup(conn=None):
+    """导出书架、进度、笔记、书签、设置与打卡为可移植的 dict。"""
+    own = conn is None
+    conn = conn or connect_db()
+    try:
+        books = []
+        for row in conn.execute("SELECT * FROM books ORDER BY id"):
+            item = dict(row)
+            item["chapters"] = json.loads(item.pop("chapters_json"))
+            books.append(item)
+        return {
+            "app": "mojuan",
+            "version": 1,
+            "exported_at": now_str(),
+            "books": books,
+            "notes": [dict(r) for r in conn.execute("SELECT * FROM notes ORDER BY id")],
+            "bookmarks": [dict(r) for r in conn.execute("SELECT * FROM bookmarks ORDER BY id")],
+            "settings": {r["key"]: r["value"] for r in conn.execute("SELECT * FROM settings")},
+            "checkins": [dict(r) for r in conn.execute("SELECT * FROM checkins ORDER BY day")],
+        }
+    finally:
+        if own:
+            conn.close()
+
+
+def import_backup(data, conn=None):
+    """从 export_backup 的 dict 恢复数据；同指纹书籍跳过，返回新增书数。"""
+    if not isinstance(data, dict) or data.get("app") != "mojuan":
+        raise ValueError("不是墨卷备份文件")
+    own = conn is None
+    conn = conn or connect_db()
+    added = 0
+    id_map = {}
+    try:
+        for book in data.get("books", []):
+            existing = conn.execute(
+                "SELECT id FROM books WHERE fingerprint=?", (book.get("fingerprint", ""),)
+            ).fetchone()
+            if existing:
+                id_map[book.get("id")] = existing["id"]
+                continue
+            chapters = book.get("chapters") or []
+            cur = conn.execute(
+                """INSERT INTO books
+                   (title, author, path, fingerprint, fmt, size, total_chars, chapter_count,
+                    chapters_json, last_chapter, last_scroll, progress, last_read, added_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    book.get("title", "未命名"), book.get("author", ""), book.get("path", ""),
+                    book.get("fingerprint", ""), book.get("fmt", "txt"), book.get("size", 0),
+                    book.get("total_chars", 0), len(chapters),
+                    json.dumps(chapters, ensure_ascii=False),
+                    book.get("last_chapter", 0), book.get("last_scroll", 0),
+                    book.get("progress", 0), book.get("last_read", ""),
+                    book.get("added_at") or now_str(),
+                ),
+            )
+            id_map[book.get("id")] = cur.lastrowid
+            added += 1
+        for note in data.get("notes", []):
+            if note.get("book_id") in id_map:
+                conn.execute(
+                    "INSERT INTO notes(book_id,chapter,quote,thought,created_at) VALUES(?,?,?,?,?)",
+                    (id_map[note["book_id"]], note.get("chapter", 0), note.get("quote", ""),
+                     note.get("thought", ""), note.get("created_at") or now_str()),
+                )
+        for bm in data.get("bookmarks", []):
+            if bm.get("book_id") in id_map:
+                conn.execute(
+                    "INSERT INTO bookmarks(book_id,chapter,scroll,label,created_at) VALUES(?,?,?,?,?)",
+                    (id_map[bm["book_id"]], bm.get("chapter", 0), bm.get("scroll", 0),
+                     bm.get("label", ""), bm.get("created_at") or now_str()),
+                )
+        for key, value in (data.get("settings") or {}).items():
+            if key in DEFAULT_SETTINGS:
+                conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, str(value)))
+        for item in data.get("checkins", []):
+            conn.execute(
+                "INSERT OR IGNORE INTO checkins(day,seconds,last_date) VALUES(?,?,?)",
+                (item.get("day"), item.get("seconds", 0), item.get("last_date", "")),
+            )
+        conn.commit()
+        return added
+    finally:
+        if own:
+            conn.close()
+
+
 # ---------------------------------------------------------------------------
 # 内置网页
 # ---------------------------------------------------------------------------
@@ -486,6 +595,9 @@ body.focus .toc,body.focus .reader .topbar .brand,body.focus .reader .topbar .co
     <div class="brand">墨卷<small>本地电子书阅读器</small></div>
     <div class="spacer"></div>
     <button class="btn" id="btn-scan">扫描导入目录</button>
+    <button class="btn" id="btn-export">导出备份</button>
+    <button class="btn" id="btn-import-backup">导入备份</button>
+    <input type="file" id="backup-input" accept=".json,application/json" hidden>
     <button class="btn primary" id="btn-upload">导入书籍</button>
     <input type="file" id="file-input" accept=".txt,.md,.markdown,.epub" multiple hidden>
   </header>
@@ -493,8 +605,10 @@ body.focus .toc,body.focus .reader .topbar .brand,body.focus .reader .topbar .co
     <div class="stats" id="stats"></div>
     <div class="tools">
       <input class="search" id="search" placeholder="搜索书名、作者…">
+      <input class="search" id="fulltext" placeholder="全文搜索关键词，回车定位章节">
       <span class="meta" id="shelf-count" style="font-size:12px;color:var(--muted)"></span>
     </div>
+    <div id="search-results" style="margin-bottom:20px"></div>
     <div class="shelf" id="shelf"></div>
     <div class="empty" id="empty" style="display:none">
       <h2>书架空空</h2>
@@ -648,6 +762,38 @@ function saveProgress(){
 }
 
 $('#search').oninput = renderShelf;
+$('#fulltext').onkeydown = async e=>{
+  if(e.key !== 'Enter') return;
+  const q = e.target.value.trim();
+  if(!q){ $('#search-results').innerHTML=''; return; }
+  const d = await api('/api/search?q='+encodeURIComponent(q));
+  $('#search-results').innerHTML = d.results.length ? d.results.map(r=>`
+    <div class="book" style="margin-bottom:10px;cursor:pointer" onclick="openBook(${r.book_id}, ${r.chapter})">
+      <div class="meta">${esc(r.book_title)} · ${esc(r.title)}</div>
+      <div>${esc(r.snippet)}</div>
+    </div>`).join('') : '<div class="meta">全文没有找到该关键词。</div>';
+};
+$('#btn-export').onclick = async()=>{
+  const d = await api('/api/backup/export');
+  const blob = new Blob([JSON.stringify(d, null, 2)], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'mojuan-backup.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('备份已导出');
+};
+$('#btn-import-backup').onclick = ()=>$('#backup-input').click();
+$('#backup-input').onchange = async e=>{
+  const f = e.target.files[0];
+  if(!f) return;
+  try{
+    const data = JSON.parse(await f.text());
+    const r = await api('/api/backup/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    await loadShelf(); toast(`备份导入完成，新增 ${r.added} 本`);
+  }catch(err){ toast('导入失败：'+err.message); }
+  e.target.value='';
+};
 $('#btn-upload').onclick = ()=>$('#file-input').click();
 $('#file-input').onchange = async e=>{
   const files = [...e.target.files];
@@ -806,6 +952,26 @@ class Handler(BaseHTTPRequestHandler):
                 with connect_db() as conn:
                     rows = conn.execute("SELECT * FROM books ORDER BY last_read DESC, added_at DESC").fetchall()
                 return self._send(200, {"books": [book_to_summary(r) for r in rows]})
+            if path == "/api/backup/export":
+                return self._send(200, export_backup())
+            if path == "/api/search":
+                query = parse_qs(urlparse(self.path).query)
+                keyword = (query.get("q") or [""])[0].strip()
+                if not keyword:
+                    return self._error(400, "请输入搜索关键词")
+                book_id = (query.get("book_id") or [None])[0]
+                results = []
+                with connect_db() as conn:
+                    if book_id:
+                        rows = conn.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchall()
+                    else:
+                        rows = conn.execute("SELECT * FROM books ORDER BY id").fetchall()
+                for row in rows:
+                    for hit in search_chapters(json.loads(row["chapters_json"]), keyword):
+                        results.append({"book_id": row["id"], "book_title": row["title"], **hit})
+                        if len(results) >= 50:
+                            break
+                return self._send(200, {"keyword": keyword, "results": results})
 
             m = re.fullmatch(r"/api/books/(\d+)/content", path)
             if m:
@@ -864,6 +1030,10 @@ class Handler(BaseHTTPRequestHandler):
                         (today, seconds, today),
                     )
                 return self._send(200, {"ok": True})
+
+            if path == "/api/backup/import":
+                added = import_backup(self._body_json())
+                return self._send(200, {"ok": True, "added": added})
 
             if path == "/api/scan":
                 data = self._body_json()
